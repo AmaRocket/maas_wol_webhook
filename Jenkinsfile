@@ -171,8 +171,13 @@ pipeline {
         stage('Clean Docker images') {
             steps {
                 script {
-                    sh 'docker rmi $(docker images -q) -f'
-                    echo "All Images was deleted"
+                    // Only remove dangling (untagged) images. The previous
+                    // "docker rmi $(docker images -q) -f" force-removed every
+                    // image on the host, failed on images used by running
+                    // containers (including the just-deployed service), and
+                    // marked the pipeline FAILURE after a successful deploy.
+                    sh 'docker image prune -f'
+                    echo 'Dangling images cleaned.'
                 }
             }
         }
