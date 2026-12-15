@@ -87,9 +87,12 @@ ACL line and reload HAProxy.
    to anyone with node access. Recommended: Docker secret + key rotation.
 4. **SSH `AutoAddPolicy`** — the service accepts any SSH host key when connecting
    to shut nodes down. Recommended: pinned `known_hosts` for the managed nodes.
-5. **Performance** — each status request lists all MAAS machines via two `curl`
-   subprocesses (observed 9–18 s per request). Recommended: cache the machine
-   list for 30–60 s.
+5. **Performance — IMPLEMENTED (2026-12-15, commit `49a3ddf`).** The MAAS
+   machine list is now cached for 30 s (`MACHINE_CACHE_TTL`) and filtered in
+   Python; stale-cache fallback on refresh failure. Status requests dropped
+   from 15–23 s to ~1 ms on a warm cache. Note: each swarm replica warms its
+   own cache independently, so the first request after a deploy still pays
+   one full fetch (~5–13 s).
 
 ## 3a. CI/CD repair notes (2026-12-15, during Step 2 deployment)
 
