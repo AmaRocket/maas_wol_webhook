@@ -31,6 +31,11 @@ username = None
 password = None
 token = None
 
+# Cache for the MAAS machine list: fetching all machines takes 15-20 s, so
+# the list is fetched once and reused for MACHINE_CACHE_TTL seconds.
+MACHINE_CACHE = {"machines": None, "timestamp": 0.0}
+MACHINE_CACHE_TTL = 30  # seconds
+
 # Configure logging
 logging.basicConfig(
     filename="/var/log/maas/wol/wol_service.log",
@@ -79,59 +84,83 @@ class HTTPWoL(http.server.SimpleHTTPRequestHandler):
         self.wfile.write(b"Unknown path!\n")
         logger.error(f"Bad path encountered: {self.path}")
 
-    def get_ip_from_api(self, mac_address=None):
-        system_id = self.headers.get("System_id")
-        API_URL = os.getenv("MAAS_API_URL")
-        API_KEY = os.getenv("MAAS_API_KEY").split(":")  # API Key for user
-        if not API_KEY:
-            raise ValueError(
-                "API key is not set. Please set the MAAS_API_KEY environment variable."
-            )
+    def _get_machines_cached(self):
+        """Return the compact MAAS machine list, cached for MACHINE_CACHE_TTL.
+
+        The list is a JSON array of {system_id, ip_address, mac_addresses}
+        objects produced by jq. On a failed refresh, a stale cached list is
+        served rather than nothing.
+        """
+        now = time.time()
+        if (
+            MACHINE_CACHE["machines"] is not None
+            and now - MACHINE_CACHE["timestamp"] < MACHINE_CACHE_TTL
+        ):
+            return MACHINE_CACHE["machines"]
         try:
-            # When a MAC address is supplied, verify it belongs to the machine
-            # resolved by system_id. This prevents a mismatched System_id header
-            # from resolving (and shutting down) the wrong node.
-            # MACs arrive regex-validated (hex, ':', '-' only), so embedding
-            # them in the jq filter is safe.
-            mac_filter = ""
-            if mac_address:
-                mac_filter = (
-                    ' | select((.mac_address // "" | ascii_downcase)'
-                    f' == "{mac_address.lower()}")'
-                )
-            # Execute curl to get machine details and parse with jq
+            API_KEY = os.getenv("MAAS_API_KEY").split(":")
+            API_URL = os.getenv("MAAS_API_URL")
             curl_command = f"""
             curl --header "Authorization: OAuth oauth_version=1.0, oauth_signature_method=PLAINTEXT, oauth_consumer_key={API_KEY[0]}, oauth_token={API_KEY[1]}, oauth_signature=&{API_KEY[2]}, oauth_nonce=$(uuid), oauth_timestamp=$(date +%s)" {API_URL} | \
-            jq -r '[.[] | {{osystem_id: .system_id, ip_addresses: .ip_addresses[0], hostname: (.hostname + "." + .domain.name), mac_address: .interface_set[0].mac_address}}] | .[] | select(.osystem_id == "{system_id}"){mac_filter} | .ip_addresses'
+            jq -c '[.[] | {{system_id: .system_id, ip_address: .ip_addresses[0], mac_addresses: [.interface_set[].mac_address]}}]'
             """
-
             result = subprocess.run(
                 curl_command, shell=True, capture_output=True, text=True, check=True
             )
+            machines = json.loads(result.stdout)
+            if not isinstance(machines, list):
+                raise ValueError("Expected a list of machines from MAAS")
+            MACHINE_CACHE["machines"] = machines
+            MACHINE_CACHE["timestamp"] = now
+            return machines
+        except (subprocess.CalledProcessError, json.JSONDecodeError, ValueError) as e:
+            logger.error("Failed to refresh MAAS machine list: %s", e)
+            if MACHINE_CACHE["machines"] is not None:
+                logger.warning("Serving stale MAAS machine list from cache.")
+                return MACHINE_CACHE["machines"]
+            return None
 
-            ip_address = result.stdout.strip()
-            logger.info(f"System ID: {system_id} -- IP: {ip_address}  \n")
-            if not ip_address:
-                if mac_address:
+    def get_ip_from_api(self, mac_address=None):
+        system_id = self.headers.get("System_id")
+        if not system_id:
+            logger.error("Missing System_id header")
+            return None
+        if not os.getenv("MAAS_API_KEY"):
+            logger.error("MAAS_API_KEY is not set")
+            return None
+        if not os.getenv("MAAS_API_URL"):
+            logger.error("MAAS_API_URL is not set")
+            return None
+
+        machines = self._get_machines_cached()
+        if not machines:
+            return None
+
+        for machine in machines:
+            if machine.get("system_id") != system_id:
+                continue
+            # Verify the machine owns the requested MAC before resolving the
+            # IP. This prevents a mismatched System_id header from resolving
+            # (and via op=stop, shutting down) the wrong node.
+            if mac_address:
+                known_macs = [
+                    m.lower() for m in machine.get("mac_addresses") or []
+                ]
+                if mac_address.lower() not in known_macs:
                     logger.error(
-                        "No IP resolved for system_id %s with MAC %s: either the "
-                        "MAC does not belong to this system_id or the machine "
-                        "has no IP in MAAS.",
-                        system_id,
+                        "MAC %s does not belong to system_id %s; refusing IP lookup.",
                         mac_address,
+                        system_id,
                     )
-                else:
-                    logger.warning("No IP address found for the system ID provided.")
+                    return None
+            ip_address = machine.get("ip_address")
+            logger.info("System ID: %s -- IP: %s", system_id, ip_address)
+            if not ip_address:
+                logger.warning("No IP address found for the system ID provided.")
                 return None
             return ip_address
-        except subprocess.CalledProcessError as e:
-            logger.error(f"Error executing MAAS command: {e.stderr}")
-        except (KeyError, IndexError) as e:
-            logger.error(
-                f"Error parsing IP address from MAAS output IP: {ip_address} error : {e}"
-            )
-        except Exception as e:
-            logger.error(f"An unexpected error occurred: {e}")
+        logger.warning("System ID %s not found in MAAS machine list", system_id)
+        return None
 
     def _ping(self, ip):
         try:
