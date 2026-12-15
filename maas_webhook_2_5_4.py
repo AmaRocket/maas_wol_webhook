@@ -15,6 +15,7 @@ import subprocess
 import sys
 import time
 import uuid
+import uuid
 
 import paramiko
 
@@ -78,7 +79,7 @@ class HTTPWoL(http.server.SimpleHTTPRequestHandler):
         self.wfile.write(b"Unknown path!\n")
         logger.error(f"Bad path encountered: {self.path}")
 
-    def get_ip_from_api(self):
+    def get_ip_from_api(self, mac_address=None):
         system_id = self.headers.get("System_id")
         API_URL = os.getenv("MAAS_API_URL")
         API_KEY = os.getenv("MAAS_API_KEY").split(":")  # API Key for user
@@ -87,10 +88,21 @@ class HTTPWoL(http.server.SimpleHTTPRequestHandler):
                 "API key is not set. Please set the MAAS_API_KEY environment variable."
             )
         try:
+            # When a MAC address is supplied, verify it belongs to the machine
+            # resolved by system_id. This prevents a mismatched System_id header
+            # from resolving (and shutting down) the wrong node.
+            # MACs arrive regex-validated (hex, ':', '-' only), so embedding
+            # them in the jq filter is safe.
+            mac_filter = ""
+            if mac_address:
+                mac_filter = (
+                    ' | select((.mac_address // "" | ascii_downcase)'
+                    f' == "{mac_address.lower()}")'
+                )
             # Execute curl to get machine details and parse with jq
             curl_command = f"""
             curl --header "Authorization: OAuth oauth_version=1.0, oauth_signature_method=PLAINTEXT, oauth_consumer_key={API_KEY[0]}, oauth_token={API_KEY[1]}, oauth_signature=&{API_KEY[2]}, oauth_nonce=$(uuid), oauth_timestamp=$(date +%s)" {API_URL} | \
-            jq -r '[.[] | {{osystem_id: .system_id, ip_addresses: .ip_addresses[0], hostname: (.hostname + "." + .domain.name), mac_address: .interface_set[0].mac_address}}] | .[] | select(.osystem_id == "{system_id}") | .ip_addresses'
+            jq -r '[.[] | {{osystem_id: .system_id, ip_addresses: .ip_addresses[0], hostname: (.hostname + "." + .domain.name), mac_address: .interface_set[0].mac_address}}] | .[] | select(.osystem_id == "{system_id}"){mac_filter} | .ip_addresses'
             """
 
             result = subprocess.run(
@@ -100,7 +112,16 @@ class HTTPWoL(http.server.SimpleHTTPRequestHandler):
             ip_address = result.stdout.strip()
             logger.info(f"System ID: {system_id} -- IP: {ip_address}  \n")
             if not ip_address:
-                logger.warning("No IP address found for the system ID provided.")
+                if mac_address:
+                    logger.error(
+                        "No IP resolved for system_id %s with MAC %s: either the "
+                        "MAC does not belong to this system_id or the machine "
+                        "has no IP in MAAS.",
+                        system_id,
+                        mac_address,
+                    )
+                else:
+                    logger.warning("No IP address found for the system ID provided.")
                 return None
             return ip_address
         except subprocess.CalledProcessError as e:
@@ -121,7 +142,7 @@ class HTTPWoL(http.server.SimpleHTTPRequestHandler):
 
     def _check_status(self, mac_address):
         try:
-            ip_address = self.get_ip_from_api()
+            ip_address = self.get_ip_from_api(mac_address)
             logger.info(ip_address)
             if ip_address and self._ping(ip_address):
                 # Update status if the machine is reachable
@@ -194,7 +215,7 @@ class HTTPWoL(http.server.SimpleHTTPRequestHandler):
         logger.info(f"WoL packet sent to MAC {mac_address}")
 
     def _stop(self, mac_address):
-        target_ip = self.get_ip_from_api()
+        target_ip = self.get_ip_from_api(mac_address)
         logger.info(target_ip)
         ssh_user = "ubuntu"
         ssh_key_path = "/root/.ssh/id_ed25519.pub"

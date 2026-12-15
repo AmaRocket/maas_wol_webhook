@@ -64,5 +64,71 @@ class TestHTTPWoL(unittest.TestCase):
         self.assertEqual(match.group("OP"), "stop")
 
 
+class TestMacSystemIdCrossCheck(unittest.TestCase):
+    """get_ip_from_api must only resolve IPs for machines that own the MAC."""
+
+    def _handler(self):
+        handler = HTTPWoL.__new__(HTTPWoL)
+        handler.headers = {"System_id": "abc123"}
+        return handler
+
+    @patch.dict(
+        os.environ,
+        {
+            "MAAS_API_KEY": "consumer:token:secret",
+            "MAAS_API_URL": "http://maas:5240/MAAS/api/2.0/machines/",
+        },
+    )
+    @patch("maas_webhook_2_5_4.subprocess.run")
+    def test_mac_mismatch_yields_no_ip(self, mock_run):
+        # jq returns nothing when the MAC does not belong to the system_id.
+        mock_run.return_value = MagicMock(stdout="")
+        handler = self._handler()
+        ip = handler.get_ip_from_api("2c:44:fd:2a:0e:2a")
+        self.assertIsNone(ip)
+        # The jq filter must contain the MAC cross-check select clause.
+        command = mock_run.call_args[0][0]
+        self.assertIn("ascii_downcase", command)
+        self.assertIn("2c:44:fd:2a:0e:2a", command)
+
+    @patch.dict(
+        os.environ,
+        {
+            "MAAS_API_KEY": "consumer:token:secret",
+            "MAAS_API_URL": "http://maas:5240/MAAS/api/2.0/machines/",
+        },
+    )
+    @patch("maas_webhook_2_5_4.subprocess.run")
+    def test_mac_match_returns_ip(self, mock_run):
+        mock_run.return_value = MagicMock(stdout="10.0.0.9\n")
+        handler = self._handler()
+        ip = handler.get_ip_from_api("2c:44:fd:2a:0e:2a")
+        self.assertEqual(ip, "10.0.0.9")
+
+    @patch.dict(
+        os.environ,
+        {
+            "MAAS_API_KEY": "consumer:token:secret",
+            "MAAS_API_URL": "http://maas:5240/MAAS/api/2.0/machines/",
+        },
+    )
+    @patch("maas_webhook_2_5_4.subprocess.run")
+    def test_missing_mac_skips_cross_check(self, mock_run):
+        # Without a MAC argument the filter must not be added (legacy behavior).
+        mock_run.return_value = MagicMock(stdout="10.0.0.9\n")
+        handler = self._handler()
+        ip = handler.get_ip_from_api()
+        self.assertEqual(ip, "10.0.0.9")
+        command = mock_run.call_args[0][0]
+        self.assertNotIn("ascii_downcase", command)
+
+    def test_check_status_and_stop_pass_mac(self):
+        # Both call sites must forward the MAC so the cross-check is enforced.
+        src = os.path.join(os.path.dirname(__file__), "..", "maas_webhook_2_5_4.py")
+        with open(src) as f:
+            source = f.read()
+        self.assertIn("self.get_ip_from_api(mac_address)", source)
+
+
 if __name__ == "__main__":
     unittest.main()
