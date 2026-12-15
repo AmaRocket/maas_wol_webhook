@@ -78,10 +78,11 @@ ACL line and reload HAProxy.
    networking and listen on `8181` directly on `rack-controller-u2` and `maas-rc`,
    bypassing HAProxy. Recommended: iptables/nftables rules on both workers
    allowing 8181 only from `10.34.64.1`, `10.34.64.2` and the monitoring node.
-2. **MAC ↔ system_id cross-check (Step 2).** For `op=stop` the SSH target is
-   resolved solely from the `System_id` header; the MAC in the URL is not
-   verified against the machine MAAS returned. A stale/mismatched header shuts
-   down the wrong node without error. Fix in `maas_webhook_2_5_4.py`.
+2. **MAC ↔ system_id cross-check — IMPLEMENTED (2026-12-15, commit `4ed5148`).**
+   `get_ip_from_api()` now verifies the machine resolved by `System_id` owns the
+   requested MAC (jq `select` on `interface_set[].mac_address`); mismatch returns
+   no IP and logs an error. Verified in production: matching MAC → status
+   resolved; wrong MAC → no IP resolved.
 3. **MAAS API key in plaintext env var** — visible via `docker service inspect`
    to anyone with node access. Recommended: Docker secret + key rotation.
 4. **SSH `AutoAddPolicy`** — the service accepts any SSH host key when connecting
@@ -89,6 +90,27 @@ ACL line and reload HAProxy.
 5. **Performance** — each status request lists all MAAS machines via two `curl`
    subprocesses (observed 9–18 s per request). Recommended: cache the machine
    list for 30–60 s.
+
+## 3a. CI/CD repair notes (2026-12-15, during Step 2 deployment)
+
+The Jenkins pipeline on `monitoring-haproxy` had multiple pre-existing breakages,
+all fixed during this session:
+
+1. **Hourly cron trigger was broken** — `/var/lib/jenkins/workspace/WOL` was
+   missing, so every trigger failed with "No such file or directory". Fixed by
+   re-cloning the repo into the workspace (`sudo -u jenkins git clone ...`).
+2. **Test stage failed**: `/var/log/maas/wol` was not writable by the `jenkins`
+   user (`Permission denied` at module import). Fixed with
+   `sudo chown -R jenkins:jenkins /var/log/maas/wol`.
+3. **Deploy stage failed**: `/var/log/docker_auto_update.log` was not writable
+   by `jenkins`. Fixed with `sudo chown jenkins:jenkins`.
+4. **Final "Clean Docker images" stage always fails** (`docker rmi -f` on
+   in-use images — it even attempts to delete the just-deployed image). This
+   marks the whole pipeline FAILURE **after** a successful deploy. Recommend
+   removing or replacing this stage.
+
+After fixes, build #28 successfully: ran 8/8 tests, built and pushed the image,
+recreated the swarm service (new digest `4dcf5200...`), 2/2 replicas running.
 
 ## 4. Production topology reference
 
