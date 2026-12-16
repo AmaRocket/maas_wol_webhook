@@ -100,9 +100,29 @@ ACL line and reload HAProxy.
    at `id_ed25519.pub` (unusable as a client key) — now `id_ed25519`.
    Operational note: if a node is reinstalled, its host key changes and
    shutdowns fail by design until the stale line is removed from
-   `known_hosts_wol` on both workers. Recommended next hardening: prefix the
-   service's entry in each node's `authorized_keys` with
-   `command="sudo shutdown now"` so the key can only ever shut the node down.
+   `known_hosts_wol` on both workers. See also section 3b (forced-command key).
+
+### 3b. Node-side hardening: forced-command SSH key (curtin preseed)
+
+The webhook's SSH key can do anything the `ubuntu` user can do on a node
+(i.e. everything, via passwordless sudo). Restrict it to exactly one command:
+
+1. **Dedicated keypair** `id_ed25519_wol` generated for the WoL service,
+   private key distributed to `/root/.ssh/id_ed25519_wol` on both worker
+   nodes (the service prefers it when present, falling back to
+   `id_ed25519`).
+2. **curtin_userdata** (`/var/snap/maas/current/preseeds/curtin_userdata` on
+   the region controller) adds the public key to every newly deployed node
+   with a forced command, so the key can only ever shut the node down:
+
+   ```
+   command="sudo shutdown now",no-port-forwarding,no-agent-forwarding,no-X11-forwarding ssh-ed25519 AAAA... wol-shutdown-key
+   ```
+
+3. **Existing nodes** need the same line appended to
+   `/home/ubuntu/.ssh/authorized_keys` manually (or via re-deployment).
+4. **Verification**: the key is useless interactively — even a fully
+   compromised webhook can only run `sudo shutdown now` on nodes.
 5. **Performance — IMPLEMENTED (2026-12-15, commit `49a3ddf`).** The MAAS
    machine list is now cached for 30 s (`MACHINE_CACHE_TTL`) and filtered in
    Python; stale-cache fallback on refresh failure. Status requests dropped

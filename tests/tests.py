@@ -21,6 +21,7 @@ from maas_webhook_2_5_4 import (
     MACHINE_CACHE as machine_cache,
     TofuHostKeyPolicy,
     _read_maas_api_key,
+    _ssh_private_key_path,
     machine_status,
 )
 
@@ -258,9 +259,23 @@ class TestTofuHostKeyPolicy(unittest.TestCase):
         self.assertIn("TofuHostKeyPolicy", source)
         self.assertNotIn("set_missing_host_key_policy(paramiko.AutoAddPolicy())", source)
         # The private key file must be referenced, not the .pub file.
-        self.assertIn('ssh_key_path = SSH_PRIVATE_KEY_PATH', source)
+        self.assertIn('ssh_key_path = _ssh_private_key_path()', source)
         self.assertIn('id_ed25519"', source)
         self.assertNotIn("id_ed25519.pub", source)
+
+
+class TestSshPrivateKeySelection(unittest.TestCase):
+    def test_dedicated_key_preferred_when_present(self):
+        with patch("maas_webhook_2_5_4.os.path.exists", return_value=True):
+            self.assertEqual(
+                _ssh_private_key_path(), "/root/.ssh/id_ed25519_wol"
+            )
+
+    def test_fallback_to_default_key(self):
+        with patch("maas_webhook_2_5_4.os.path.exists", return_value=False):
+            self.assertEqual(
+                _ssh_private_key_path(), "/root/.ssh/id_ed25519"
+            )
 
 
 if __name__ == "__main__":

@@ -41,6 +41,19 @@ MACHINE_CACHE_TTL = 30  # seconds
 # rejected. The separate file avoids touching the host's own known_hosts.
 SSH_KNOWN_HOSTS_PATH = "/root/.ssh/known_hosts_wol"
 SSH_PRIVATE_KEY_PATH = "/root/.ssh/id_ed25519"
+SSH_DEDICATED_KEY_PATH = "/root/.ssh/id_ed25519_wol"
+
+
+def _ssh_private_key_path():
+    """Prefer the dedicated forced-command key when it has been provisioned.
+
+    The dedicated key's public half is installed on nodes with
+    command="sudo shutdown now" (see curtin_userdata), so it can only ever
+    shut a node down. Nodes without it fall back to the host's default key.
+    """
+    if os.path.exists(SSH_DEDICATED_KEY_PATH):
+        return SSH_DEDICATED_KEY_PATH
+    return SSH_PRIVATE_KEY_PATH
 
 
 class TofuHostKeyPolicy(paramiko.MissingHostKeyPolicy):
@@ -298,7 +311,7 @@ class HTTPWoL(http.server.SimpleHTTPRequestHandler):
         target_ip = self.get_ip_from_api(mac_address)
         logger.info(target_ip)
         ssh_user = "ubuntu"
-        ssh_key_path = SSH_PRIVATE_KEY_PATH
+        ssh_key_path = _ssh_private_key_path()
         connection_timeout = 3
 
         if not target_ip:
