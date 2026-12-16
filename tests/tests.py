@@ -1,10 +1,14 @@
 import json
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 from io import BytesIO
 from unittest.mock import MagicMock, mock_open, patch
+
+import paramiko
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 from io import BytesIO
@@ -15,6 +19,7 @@ from maas_webhook_2_5_4 import (
     POST_REGEX,
     HTTPWoL,
     MACHINE_CACHE as machine_cache,
+    TofuHostKeyPolicy,
     _read_maas_api_key,
     machine_status,
 )
@@ -208,6 +213,54 @@ class TestGetIpFromApi(unittest.TestCase):
         with open(src) as f:
             source = f.read()
         self.assertIn("self.get_ip_from_api(mac_address)", source)
+
+
+class TestTofuHostKeyPolicy(unittest.TestCase):
+    """Unknown host keys are pinned once; save failures fail closed."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.kh_path = os.path.join(self.tmp, "known_hosts_wol")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    @staticmethod
+    def _client_with_keys():
+        client = MagicMock()
+        client._host_keys = paramiko.HostKeys()
+        return client
+
+    def test_unknown_key_saved_and_persisted(self):
+        client = self._client_with_keys()
+        TofuHostKeyPolicy(self.kh_path).missing_host_key(
+            client, "10.0.0.9", paramiko.RSAKey.generate(2048)
+        )
+        self.assertIsNotNone(client._host_keys.lookup("10.0.0.9"))
+        # The key survives a reload: this is what pins future connections.
+        reloaded = paramiko.HostKeys()
+        reloaded.load(self.kh_path)
+        self.assertIsNotNone(reloaded.lookup("10.0.0.9"))
+
+    def test_save_failure_fails_closed(self):
+        client = self._client_with_keys()
+        with patch("builtins.open", side_effect=OSError("read-only")):
+            with self.assertRaises(paramiko.SSHException):
+                TofuHostKeyPolicy(self.kh_path).missing_host_key(
+                    client, "10.0.0.9", paramiko.RSAKey.generate(2048)
+                )
+
+    def test_stop_uses_tofu_policy(self):
+        # The shutdown path must not fall back to AutoAddPolicy.
+        src = os.path.join(os.path.dirname(__file__), "..", "maas_webhook_2_5_4.py")
+        with open(src) as f:
+            source = f.read()
+        self.assertIn("TofuHostKeyPolicy", source)
+        self.assertNotIn("set_missing_host_key_policy(paramiko.AutoAddPolicy())", source)
+        # The private key file must be referenced, not the .pub file.
+        self.assertIn('ssh_key_path = SSH_PRIVATE_KEY_PATH', source)
+        self.assertIn('id_ed25519"', source)
+        self.assertNotIn("id_ed25519.pub", source)
 
 
 if __name__ == "__main__":

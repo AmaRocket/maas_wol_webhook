@@ -36,6 +36,39 @@ token = None
 MACHINE_CACHE = {"machines": None, "timestamp": 0.0}
 MACHINE_CACHE_TTL = 30  # seconds
 
+# SSH shutdown path. Host keys are pinned trust-on-first-use: the first
+# connection to a host accepts and persists its key, any later mismatch is
+# rejected. The separate file avoids touching the host's own known_hosts.
+SSH_KNOWN_HOSTS_PATH = "/root/.ssh/known_hosts_wol"
+SSH_PRIVATE_KEY_PATH = "/root/.ssh/id_ed25519"
+
+
+class TofuHostKeyPolicy(paramiko.MissingHostKeyPolicy):
+    """Accept an unknown host key once, persist it, reject later mismatches.
+
+    Replaces paramiko.AutoAddPolicy(), which re-trusted every connection and
+    let any host answering at the target IP receive the shutdown command.
+    """
+
+    def __init__(self, known_hosts_path):
+        self.known_hosts_path = known_hosts_path
+
+    def missing_host_key(self, client, hostname, key):
+        client._host_keys.add(hostname, key.get_name(), key)
+        try:
+            client._host_keys.save(self.known_hosts_path)
+        except OSError as e:
+            # Fail closed: never run commands over an unverified connection.
+            raise paramiko.SSHException(
+                "Could not persist SSH host key for %s: %s" % (hostname, e)
+            )
+        logger.warning(
+            "Pinned SSH host key for %s (%s) in %s",
+            hostname,
+            key.get_name(),
+            self.known_hosts_path,
+        )
+
 # Configure logging
 logging.basicConfig(
     filename="/var/log/maas/wol/wol_service.log",
@@ -265,7 +298,7 @@ class HTTPWoL(http.server.SimpleHTTPRequestHandler):
         target_ip = self.get_ip_from_api(mac_address)
         logger.info(target_ip)
         ssh_user = "ubuntu"
-        ssh_key_path = "/root/.ssh/id_ed25519.pub"
+        ssh_key_path = SSH_PRIVATE_KEY_PATH
         connection_timeout = 3
 
         if not target_ip:
@@ -287,7 +320,11 @@ class HTTPWoL(http.server.SimpleHTTPRequestHandler):
 
             # Proceed with sending the shutdown signal.
             ssh = paramiko.SSHClient()
-            ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+            try:
+                ssh.load_host_keys(SSH_KNOWN_HOSTS_PATH)
+            except IOError:
+                pass  # no known_hosts file yet; first use creates it
+            ssh.set_missing_host_key_policy(TofuHostKeyPolicy(SSH_KNOWN_HOSTS_PATH))
             ssh.connect(
                 target_ip,
                 username=ssh_user,
