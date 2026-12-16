@@ -31,10 +31,12 @@ username = None
 password = None
 token = None
 
-# Cache for the MAAS machine list: fetching all machines takes 15-20 s, so
-# the list is fetched once and reused for MACHINE_CACHE_TTL seconds.
+# Cache for the MAAS machine list: fetching all machines takes 4-15 s, so
+# the list is fetched once and reused for MACHINE_CACHE_TTL seconds. The TTL
+# covers MAAS's periodic power polls (power_type "webhook" calls the status
+# path), which would otherwise each pay a full uncached fetch.
 MACHINE_CACHE = {"machines": None, "timestamp": 0.0}
-MACHINE_CACHE_TTL = 30  # seconds
+MACHINE_CACHE_TTL = 300  # seconds
 
 # SSH shutdown path. Host keys are pinned trust-on-first-use: the first
 # connection to a host accepts and persists its key, any later mismatch is
