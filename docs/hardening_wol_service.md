@@ -125,12 +125,25 @@ The webhook's SSH key can do anything the `ubuntu` user can do on a node
    shut the node down through the restricted key).
 4. **Verification**: the key is useless interactively — even a fully
    compromised webhook can only run `sudo shutdown now` on nodes.
-5. **Performance — IMPLEMENTED (2026-12-15, commit `49a3ddf`).** The MAAS
-   machine list is now cached for 30 s (`MACHINE_CACHE_TTL`) and filtered in
-   Python; stale-cache fallback on refresh failure. Status requests dropped
-   from 15–23 s to ~1 ms on a warm cache. Note: each swarm replica warms its
-   own cache independently, so the first request after a deploy still pays
-   one full fetch (~5–13 s).
+5. **Performance — IMPLEMENTED (2026-12-15, commit `49a3ddf`; TTL extended
+   2026-12-16, commit `73ed463`).** The MAAS machine list is cached
+   (`MACHINE_CACHE_TTL = 300` s) and filtered in Python; stale-cache fallback
+   on refresh failure. Status requests dropped from 15–23 s to ~1–7 ms on a
+   warm cache. Note: each swarm replica warms its own cache independently, so
+   the first request after a deploy (or after the TTL expires) still pays one
+   full fetch (~5–13 s).
+
+   Discovery (2026-12-16): the yellow nodes' power type in MAAS is
+   **`webhook`** — MAAS itself uses this service as its power driver. That
+   means every "Check power" in the MAAS UI calls the webhook's status path,
+   so the original 30 s TTL expired between MAAS's power polls and each check
+   paid a full uncached machine-list fetch (~15 s). With the 300 s TTL,
+   "Check power" is ~ms on a warm cache (build #36). Related consequences:
+   - After an out-of-band SSH shutdown, the MAAS UI power state stays stale
+     until MAAS's next power poll through the webhook driver.
+   - Future improvement option: have the UI call MAAS's own power actions
+     (`op=power_off`) instead of the webhook directly, so MAAS tracks the
+     expected power state itself.
 
 ## 3a. CI/CD repair notes (2026-12-15, during Step 2 deployment)
 
