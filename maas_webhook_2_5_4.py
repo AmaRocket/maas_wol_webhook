@@ -230,7 +230,11 @@ class HTTPWoL(http.server.SimpleHTTPRequestHandler):
 
     def _ping(self, ip):
         try:
-            subprocess.check_call(["ping", "-c", "1", ip], stdout=subprocess.DEVNULL)
+            # -W 2 caps the wait for offline hosts: without it a powered-off
+            # node stalls every status check for ~10 s (slow during release).
+            subprocess.check_call(
+                ["ping", "-c", "1", "-W", "2", ip], stdout=subprocess.DEVNULL
+            )
             return True
         except subprocess.CalledProcessError:
             return False
