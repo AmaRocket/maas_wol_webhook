@@ -92,8 +92,17 @@ ACL line and reload HAProxy.
    'maas-api-key' credential; the next deploy packages it automatically.
    Rotating the actual MAAS key is still recommended (it was exposed in
    service inspect output and container logs before this change).
-4. **SSH `AutoAddPolicy`** — the service accepts any SSH host key when connecting
-   to shut nodes down. Recommended: pinned `known_hosts` for the managed nodes.
+4. **SSH `AutoAddPolicy` — IMPLEMENTED (2026-12-16, commit `28b33f8`).**
+   The shutdown SSH path now pins host keys trust-on-first-use: unknown keys
+   are accepted once and saved to `/root/.ssh/known_hosts_wol` (in the
+   already-mounted volume); a later key mismatch is rejected, closing the
+   IP-spoofing/reassignment hole. Also fixed: the SSH client key path pointed
+   at `id_ed25519.pub` (unusable as a client key) — now `id_ed25519`.
+   Operational note: if a node is reinstalled, its host key changes and
+   shutdowns fail by design until the stale line is removed from
+   `known_hosts_wol` on both workers. Recommended next hardening: prefix the
+   service's entry in each node's `authorized_keys` with
+   `command="sudo shutdown now"` so the key can only ever shut the node down.
 5. **Performance — IMPLEMENTED (2026-12-15, commit `49a3ddf`).** The MAAS
    machine list is now cached for 30 s (`MACHINE_CACHE_TTL`) and filtered in
    Python; stale-cache fallback on refresh failure. Status requests dropped
