@@ -120,7 +120,9 @@ The webhook's SSH key can do anything the `ubuntu` user can do on a node
    ```
 
 3. **Existing nodes** need the same line appended to
-   `/home/ubuntu/.ssh/authorized_keys` manually (or via re-deployment).
+   `/home/ubuntu/.ssh/authorized_keys` manually (or via re-deployment) —
+   done for yellow02 and verified end-to-end on 2026-12-16 (stop via webhook
+   shut the node down through the restricted key).
 4. **Verification**: the key is useless interactively — even a fully
    compromised webhook can only run `sudo shutdown now` on nodes.
 5. **Performance — IMPLEMENTED (2026-12-15, commit `49a3ddf`).** The MAAS
