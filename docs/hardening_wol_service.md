@@ -83,8 +83,15 @@ ACL line and reload HAProxy.
    requested MAC (jq `select` on `interface_set[].mac_address`); mismatch returns
    no IP and logs an error. Verified in production: matching MAC → status
    resolved; wrong MAC → no IP resolved.
-3. **MAAS API key in plaintext env var** — visible via `docker service inspect`
-   to anyone with node access. Recommended: Docker secret + key rotation.
+3. **MAAS API key in plaintext env var — IMPLEMENTED (2026-12-16, commit
+   `d09a367`).** The key is now delivered as a Docker secret
+   (`/run/secrets/maas_api_key` inside the container) instead of an env var,
+   and the startup code no longer prints it to container stdout. The
+   Jenkinsfile creates a per-build secret (`maas_api_key_${BUILD_NUMBER}`)
+   from the Jenkins credential, so rotating the key = updating the
+   'maas-api-key' credential; the next deploy packages it automatically.
+   Rotating the actual MAAS key is still recommended (it was exposed in
+   service inspect output and container logs before this change).
 4. **SSH `AutoAddPolicy`** — the service accepts any SSH host key when connecting
    to shut nodes down. Recommended: pinned `known_hosts` for the managed nodes.
 5. **Performance — IMPLEMENTED (2026-12-15, commit `49a3ddf`).** The MAAS
