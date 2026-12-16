@@ -152,16 +152,28 @@ pipeline {
                 script {
                     sh '''
                         echo "Re-creating Docker Swarm service..." | tee -a $LOG_FILE
+                        # Pass the MAAS API key as a Docker secret instead of a
+                        # plain env var (env vars are readable via
+                        # "docker service inspect" by anyone with node access).
+                        # The per-build secret name makes rotation automatic:
+                        # every deploy packages the current key from the
+                        # Jenkins credential into a fresh secret.
+                        SECRET_NAME="maas_api_key_${BUILD_NUMBER}"
+                        printf '%s' "$MAAS_API_KEY" | docker secret create "$SECRET_NAME" -
                         docker service create \
                             --name $DOCKER_SERVICE \
                             --constraint 'node.labels.role == worker' \
                             --network host \
-                            -e MAAS_API_KEY=$MAAS_API_KEY \
+                            --secret source=${SECRET_NAME},target=maas_api_key \
                             -e MAAS_API_URL=$MAAS_API_URL \
                             --mount type=bind,source=/root/.ssh,target=/root/.ssh \
                             --restart-condition on-failure \
                             --replicas 2 \
                             $DOCKER_IMAGE:latest
+                        # Remove secrets from previous builds. Secrets still
+                        # referenced by draining tasks cannot be removed yet;
+                        # those failures are ignored and cleaned up next run.
+                        docker secret ls --format '{{.Name}}' | grep '^maas_api_key_' | grep -v "^${SECRET_NAME}$" | xargs -r docker secret rm || true
                         echo "Docker Swarm service recreated successfully." | tee -a $LOG_FILE
                         '''
                 }

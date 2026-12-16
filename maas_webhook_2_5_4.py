@@ -44,14 +44,32 @@ logging.basicConfig(
 )
 logger = logging.getLogger("HTTPWoL")
 
-api_key = os.getenv("MAAS_API_KEY")
+def _read_maas_api_key():
+    """Read the MAAS API key from the Docker secret file, falling back to env.
+
+    The key must never be logged: it is passed as a Docker secret mounted at
+    /run/secrets/maas_api_key (env vars are readable via "docker service
+    inspect" by anyone with node access).
+    """
+    try:
+        with open("/run/secrets/maas_api_key") as f:
+            key = f.read().strip()
+        if key:
+            return key
+    except OSError:
+        pass
+    return os.getenv("MAAS_API_KEY")
+
+
+api_key = _read_maas_api_key()
 if not api_key:
-    print("MAAS_API_KEY environment variable is not set")
-print(f"Using MAAS_API_KEY: {api_key}")
+    print(
+        "MAAS API key is not set (expected /run/secrets/maas_api_key "
+        "or MAAS_API_KEY environment variable)"
+    )
 api_url = os.getenv("MAAS_API_URL")
 if not api_url:
     print("MAAS_API_URL environment variable is not set")
-print(f"Using MAAS_API_URL: {api_url}")
 
 
 class HTTPWoL(http.server.SimpleHTTPRequestHandler):
@@ -98,7 +116,7 @@ class HTTPWoL(http.server.SimpleHTTPRequestHandler):
         ):
             return MACHINE_CACHE["machines"]
         try:
-            API_KEY = os.getenv("MAAS_API_KEY").split(":")
+            API_KEY = _read_maas_api_key().split(":")
             API_URL = os.getenv("MAAS_API_URL")
             curl_command = f"""
             curl --header "Authorization: OAuth oauth_version=1.0, oauth_signature_method=PLAINTEXT, oauth_consumer_key={API_KEY[0]}, oauth_token={API_KEY[1]}, oauth_signature=&{API_KEY[2]}, oauth_nonce=$(uuid), oauth_timestamp=$(date +%s)" {API_URL} | \
@@ -125,8 +143,8 @@ class HTTPWoL(http.server.SimpleHTTPRequestHandler):
         if not system_id:
             logger.error("Missing System_id header")
             return None
-        if not os.getenv("MAAS_API_KEY"):
-            logger.error("MAAS_API_KEY is not set")
+        if not _read_maas_api_key():
+            logger.error("MAAS API key is not set")
             return None
         if not os.getenv("MAAS_API_URL"):
             logger.error("MAAS_API_URL is not set")

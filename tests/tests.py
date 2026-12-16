@@ -4,7 +4,7 @@ import subprocess
 import sys
 import unittest
 from io import BytesIO
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, mock_open, patch
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 from io import BytesIO
@@ -15,8 +15,20 @@ from maas_webhook_2_5_4 import (
     POST_REGEX,
     HTTPWoL,
     MACHINE_CACHE as machine_cache,
+    _read_maas_api_key,
     machine_status,
 )
+
+
+class TestReadMaasApiKey(unittest.TestCase):
+    def test_key_read_from_docker_secret_file(self):
+        with patch("builtins.open", mock_open(read_data="secret-key\n")):
+            self.assertEqual(_read_maas_api_key(), "secret-key")
+
+    @patch.dict(os.environ, {"MAAS_API_KEY": "env-key"}, clear=False)
+    def test_key_falls_back_to_env_when_no_secret_file(self):
+        with patch("builtins.open", side_effect=OSError("missing")):
+            self.assertEqual(_read_maas_api_key(), "env-key")
 
 
 class TestHTTPWoL(unittest.TestCase):
