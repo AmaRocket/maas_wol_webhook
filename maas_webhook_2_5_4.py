@@ -314,6 +314,17 @@ class HTTPWoL(http.server.SimpleHTTPRequestHandler):
         logger.info(f"WoL packet sent to MAC {mac_address}")
 
     def _stop(self, mac_address):
+        # Power-off must be idempotent: MAAS release calls this even when the
+        # node is already down (a released machine may no longer have an IP
+        # in MAAS), and a 500 here fails the whole release.
+        if not self._check_status(mac_address):
+            logger.info(f"Machine {mac_address} is already stopped.")
+            self.send_response(http.client.OK)
+            self.send_header("Content-Type", "text/plain")
+            self.end_headers()
+            self.wfile.write(b"Machine is already stopped!\n")
+            return
+
         target_ip = self.get_ip_from_api(mac_address)
         logger.info(target_ip)
         ssh_user = "ubuntu"
@@ -329,14 +340,6 @@ class HTTPWoL(http.server.SimpleHTTPRequestHandler):
             return
 
         try:
-            # Before sending the shutdown signal, verify the machine's status.
-            if not self._check_status(mac_address):
-                logger.info(f"Machine {mac_address} is already stopped.")
-                self.send_response(http.client.OK)
-                self.end_headers()
-                self.wfile.write(b"Machine is already stopped!\n")
-                return
-
             # Proceed with sending the shutdown signal.
             ssh = paramiko.SSHClient()
             try:

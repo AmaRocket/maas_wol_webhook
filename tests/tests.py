@@ -278,5 +278,42 @@ class TestSshPrivateKeySelection(unittest.TestCase):
             )
 
 
+class TestStopIdempotent(unittest.TestCase):
+    """Power-off must succeed when the node is already down: MAAS release
+    calls op=stop on machines that may no longer have an IP in MAAS."""
+
+    def _handler(self, check_result):
+        handler = HTTPWoL.__new__(HTTPWoL)
+        handler.headers = {"System_id": "abc123"}
+        handler._check_status = MagicMock(return_value=check_result)
+        handler.get_ip_from_api = MagicMock(return_value=None)
+        handler.send_response = MagicMock()
+        handler.send_header = MagicMock()
+        handler.end_headers = MagicMock()
+        handler.wfile = BytesIO()
+        return handler
+
+    def test_stop_unreachable_node_returns_200(self):
+        handler = self._handler(check_result=False)
+        handler._stop("2c:44:fd:2a:0e:2a")
+        self.assertEqual(handler.send_response.call_args[0][0], 200)
+        self.assertIn(b"already stopped", handler.wfile.getvalue())
+        # No IP resolution must happen once the node is known to be down.
+        handler.get_ip_from_api.assert_not_called()
+
+    def test_stop_reachable_node_proceeds(self):
+        handler = self._handler(check_result=True)
+        handler.get_ip_from_api = MagicMock(return_value="10.0.0.9")
+        # Make ssh.connect raise so we stop right after IP resolution.
+        with patch("maas_webhook_2_5_4.paramiko.SSHClient") as client_cls:
+            client_cls.return_value.connect = MagicMock(
+                side_effect=paramiko.SSHException("stop")
+            )
+            handler._stop("2c:44:fd:2a:0e:2a")
+        # The flow proceeded past the already-stopped early return.
+        handler.get_ip_from_api.assert_called_once_with("2c:44:fd:2a:0e:2a")
+        self.assertEqual(handler.send_response.call_args[0][0], 500)
+
+
 if __name__ == "__main__":
     unittest.main()
