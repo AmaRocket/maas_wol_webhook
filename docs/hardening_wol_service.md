@@ -151,6 +151,17 @@ The webhook's SSH key can do anything the `ubuntu` user can do on a node
      even when the node is already down and has no IP in MAAS — the endpoint
      returns 200 "already stopped" in that case instead of a 500 that failed
      the release ("Failed to power off node").
+6. **Rate limiting — IMPLEMENTED (2026-12-16, commit `38367b1`).** Per-client-IP
+   limit of `RATE_LIMIT_MAX_REQUESTS` (default 30) requests per
+   `RATE_LIMIT_WINDOW_SECONDS` (default 10 s), both env-configurable. Floods
+   get `429 Too Many Requests` + `Retry-After`; `GET /health` is exempt so
+   HAProxy health checks never flap. Verified in production: a 60-request
+   burst yields 30×200 + 30×429 with /health unaffected. Note the per-IP
+   bucket is per replica (each of the 2 replicas counts independently).
+   - `op=stop` is idempotent (commit `5ffb2b0`): MAAS release runs a power-off
+     even when the node is already down and has no IP in MAAS — the endpoint
+     returns 200 "already stopped" in that case instead of a 500 that failed
+     the release ("Failed to power off node").
 
 ## 3a. CI/CD repair notes (2026-12-15, during Step 2 deployment)
 
