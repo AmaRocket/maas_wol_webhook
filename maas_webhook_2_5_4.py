@@ -2,6 +2,7 @@
 
 import argparse
 import base64
+from collections import deque
 import http.server
 import json
 import logging
@@ -13,8 +14,8 @@ import socket
 import socketserver
 import subprocess
 import sys
+import threading
 import time
-import uuid
 import uuid
 
 import paramiko
@@ -37,6 +38,13 @@ token = None
 # path), which would otherwise each pay a full uncached fetch.
 MACHINE_CACHE = {"machines": None, "timestamp": 0.0}
 MACHINE_CACHE_TTL = 300  # seconds
+
+# Per-client-IP rate limiting: protects the host from request floods (each
+# status request runs subprocesses and a ping). Health checks are exempt.
+RATE_LIMIT_MAX_REQUESTS = int(os.getenv("RATE_LIMIT_MAX_REQUESTS", "30"))
+RATE_LIMIT_WINDOW_SECONDS = float(os.getenv("RATE_LIMIT_WINDOW_SECONDS", "10"))
+_rate_limit_buckets = {}
+_rate_limit_lock = threading.Lock()
 
 # SSH shutdown path. Host keys are pinned trust-on-first-use: the first
 # connection to a host accepts and persists its key, any later mismatch is
@@ -143,6 +151,38 @@ class HTTPWoL(http.server.SimpleHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(b"Unauthorized!\n")
         return False
+
+    def _rate_limited(self):
+        """Return True when this client exceeded its request allowance."""
+        client_ip = self.client_address[0]
+        now = time.time()
+        with _rate_limit_lock:
+            timestamps = _rate_limit_buckets.get(client_ip)
+            if timestamps is None:
+                timestamps = _rate_limit_buckets[client_ip] = deque()
+            while timestamps and timestamps[0] <= now - RATE_LIMIT_WINDOW_SECONDS:
+                timestamps.popleft()
+            if len(timestamps) >= RATE_LIMIT_MAX_REQUESTS:
+                logger.warning("Rate limit exceeded for client %s", client_ip)
+                return True
+            timestamps.append(now)
+            # Drop stale clients occasionally so memory stays bounded.
+            if len(_rate_limit_buckets) > 1024:
+                stale = [
+                    ip
+                    for ip, ts in _rate_limit_buckets.items()
+                    if not ts or ts[-1] <= now - RATE_LIMIT_WINDOW_SECONDS
+                ]
+                for ip in stale:
+                    del _rate_limit_buckets[ip]
+        return False
+
+    def _send_429(self):
+        self.send_response(http.client.TOO_MANY_REQUESTS)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Retry-After", str(int(RATE_LIMIT_WINDOW_SECONDS)))
+        self.end_headers()
+        self.wfile.write(b"Rate limit exceeded!\n")
 
     def _bad_path(self):
         self.send_response(http.client.BAD_REQUEST)
@@ -258,6 +298,10 @@ class HTTPWoL(http.server.SimpleHTTPRequestHandler):
         try:
             if self.path == "/health":
                 self._health_check()
+                return
+
+            if self._rate_limited():
+                self._send_429()
                 return
 
             if not self._authenticate():
@@ -380,6 +424,9 @@ class HTTPWoL(http.server.SimpleHTTPRequestHandler):
                 ssh.close()
 
     def do_POST(self):
+        if self._rate_limited():
+            self._send_429()
+            return
         if not self._authenticate():
             return
         m = POST_REGEX.search(self.path)

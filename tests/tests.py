@@ -4,7 +4,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from collections import deque
 from io import BytesIO
 from unittest.mock import MagicMock, mock_open, patch
 
@@ -20,6 +22,7 @@ from maas_webhook_2_5_4 import (
     HTTPWoL,
     MACHINE_CACHE as machine_cache,
     TofuHostKeyPolicy,
+    _rate_limit_buckets,
     _read_maas_api_key,
     _ssh_private_key_path,
     machine_status,
@@ -313,6 +316,62 @@ class TestStopIdempotent(unittest.TestCase):
         # The flow proceeded past the already-stopped early return.
         handler.get_ip_from_api.assert_called_once_with("2c:44:fd:2a:0e:2a")
         self.assertEqual(handler.send_response.call_args[0][0], 500)
+
+
+class TestRateLimiting(unittest.TestCase):
+    def setUp(self):
+        _rate_limit_buckets.clear()
+
+    def tearDown(self):
+        _rate_limit_buckets.clear()
+
+    def _handler(self, ip="10.9.9.9"):
+        handler = HTTPWoL.__new__(HTTPWoL)
+        handler.client_address = (ip, 12345)
+        return handler
+
+    @patch("maas_webhook_2_5_4.RATE_LIMIT_MAX_REQUESTS", 2)
+    @patch("maas_webhook_2_5_4.RATE_LIMIT_WINDOW_SECONDS", 10)
+    def test_limit_exceeded_after_max_requests(self):
+        handler = self._handler()
+        self.assertFalse(handler._rate_limited())
+        self.assertFalse(handler._rate_limited())
+        self.assertTrue(handler._rate_limited())
+
+    @patch("maas_webhook_2_5_4.RATE_LIMIT_MAX_REQUESTS", 2)
+    @patch("maas_webhook_2_5_4.RATE_LIMIT_WINDOW_SECONDS", 10)
+    def test_clients_are_independent(self):
+        flooded = self._handler("10.9.9.1")
+        fresh = self._handler("10.9.9.2")
+        for _ in range(3):
+            flooded._rate_limited()
+        self.assertTrue(flooded._rate_limited())
+        self.assertFalse(fresh._rate_limited())
+
+    @patch("maas_webhook_2_5_4.RATE_LIMIT_MAX_REQUESTS", 2)
+    @patch("maas_webhook_2_5_4.RATE_LIMIT_WINDOW_SECONDS", 10)
+    def test_window_expiry_allows_again(self):
+        handler = self._handler()
+        for _ in range(2):
+            handler._rate_limited()
+        self.assertTrue(handler._rate_limited())
+        # Age out the bucket: the client is allowed again.
+        _rate_limit_buckets["10.9.9.9"] = deque([time.time() - 100])
+        self.assertFalse(handler._rate_limited())
+
+    def test_health_check_exempt_from_rate_limit(self):
+        handler = self._handler("127.0.0.1")
+        handler.path = "/health"
+        handler.headers = {}
+        handler.wfile = BytesIO()
+        handler.send_response = MagicMock()
+        handler.send_header = MagicMock()
+        handler.end_headers = MagicMock()
+        # Fill the bucket for this IP: /health must still be served.
+        for _ in range(5):
+            handler._rate_limited()
+        handler.do_GET()
+        self.assertIn(b"OK", handler.wfile.getvalue())
 
 
 if __name__ == "__main__":
