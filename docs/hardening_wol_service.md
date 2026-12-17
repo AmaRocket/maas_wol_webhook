@@ -158,6 +158,28 @@ The webhook's SSH key can do anything the `ubuntu` user can do on a node
    HAProxy health checks never flap. Verified in production: a 60-request
    burst yields 30×200 + 30×429 with /health unaffected. Note the per-IP
    bucket is per replica (each of the 2 replicas counts independently).
+7. **Direct 8181 exposure on the workers — IMPLEMENTED (2026-12-16).**
+   The containers bind `0.0.0.0:8181` (host network), so the service was
+   reachable directly on both workers, bypassing the HAProxy allowlist.
+   Fixed with iptables INPUT rules on each worker:
+
+   ```
+   -A INPUT -s 10.34.64.1/32 -p tcp --dport 8181 -j ACCEPT
+   -A INPUT -s 10.34.64.2/32 -p tcp --dport 8181 -j ACCEPT
+   -A INPUT -s 10.34.64.3/32 -p tcp --dport 8181 -j ACCEPT
+   -A INPUT -p tcp --dport 8181 -j DROP
+   ```
+
+   - Persisted via `/usr/local/bin/wol_8181_firewall.sh` (idempotent) +
+     enabled systemd unit `wol-8181-firewall.service` on both workers
+     (no extra packages needed; workers had no netfilter-persistent/ufw).
+   - Verified: HAProxy health checks (10.34.64.3 → 8181) return 200 on both
+     workers; status polls through HAProxy unaffected.
+   - Rollback: `iptables -D INPUT -p tcp --dport 8181 -j DROP` on a worker
+     (or disable the systemd unit). To add a new caller, insert its ACCEPT
+     rule **before** the DROP rule.
+   - Negative test (from any machine outside the allowlist that can route to
+     the workers): `curl -m 5 http://10.34.64.1:8181/health` must time out.
    - `op=stop` is idempotent (commit `5ffb2b0`): MAAS release runs a power-off
      even when the node is already down and has no IP in MAAS — the endpoint
      returns 200 "already stopped" in that case instead of a 500 that failed
