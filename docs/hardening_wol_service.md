@@ -147,6 +147,10 @@ The webhook's SSH key can do anything the `ubuntu` user can do on a node
    - Ping wait capped at 2 s (`ping -W 2`, commit `1f51a9d`): status checks
      for powered-off nodes take ~2 s instead of ~10 s, which also speeds up
      MAAS release/power-verify flows on offline machines.
+   - `op=stop` is idempotent (commit `5ffb2b0`): MAAS release runs a power-off
+     even when the node is already down and has no IP in MAAS — the endpoint
+     returns 200 "already stopped" in that case instead of a 500 that failed
+     the release ("Failed to power off node").
 
 ## 3a. CI/CD repair notes (2026-12-15, during Step 2 deployment)
 
