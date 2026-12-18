@@ -3,6 +3,7 @@
 import argparse
 import base64
 from collections import deque
+from email.utils import parsedate_to_datetime
 import http.server
 import json
 import logging
@@ -50,6 +51,7 @@ _rate_limit_lock = threading.Lock()
 # connection to a host accepts and persists its key, any later mismatch is
 # rejected. The separate file avoids touching the host's own known_hosts.
 SSH_KNOWN_HOSTS_PATH = "/root/.ssh/known_hosts_wol"
+SSH_PIN_DB_PATH = SSH_KNOWN_HOSTS_PATH + ".pins"
 SSH_PRIVATE_KEY_PATH = "/root/.ssh/id_ed25519"
 SSH_DEDICATED_KEY_PATH = "/root/.ssh/id_ed25519_wol"
 
@@ -64,6 +66,109 @@ def _ssh_private_key_path():
     if os.path.exists(SSH_DEDICATED_KEY_PATH):
         return SSH_DEDICATED_KEY_PATH
     return SSH_PRIVATE_KEY_PATH
+
+
+def _record_pin(hostname, when):
+    """Persist when a host key was pinned, as {hostname: epoch seconds}.
+
+    The pin time is what a later rotation decision compares against the
+    machine's reinstall history in MAAS.
+    """
+    pins = {}
+    try:
+        with open(SSH_PIN_DB_PATH) as f:
+            pins = json.load(f)
+    except (OSError, ValueError):
+        pass
+    pins[hostname] = when
+    try:
+        with open(SSH_PIN_DB_PATH, "w") as f:
+            json.dump(pins, f)
+    except OSError as e:
+        logger.warning("Could not record pin time for %s: %s", hostname, e)
+
+
+def _pinned_at(hostname):
+    """Return when the host key was pinned (epoch seconds), None if unknown."""
+    try:
+        with open(SSH_PIN_DB_PATH) as f:
+            return json.load(f).get(hostname)
+    except (OSError, ValueError):
+        return None
+
+
+def _drop_pin(hostname):
+    """Remove every entry for hostname from the pinned-hosts file.
+
+    Used to rotate a stale pin so the next connection re-pins via TOFU.
+    """
+    try:
+        with open(SSH_KNOWN_HOSTS_PATH) as f:
+            lines = f.readlines()
+    except OSError as e:
+        logger.error(
+            "Could not read %s to rotate key for %s: %s",
+            SSH_KNOWN_HOSTS_PATH,
+            hostname,
+            e,
+        )
+        return False
+    kept = [ln for ln in lines if not (ln.split() and hostname in ln.split()[0])]
+    if kept == lines:
+        return True
+    try:
+        with open(SSH_KNOWN_HOSTS_PATH, "w") as f:
+            f.writelines(kept)
+    except OSError as e:
+        logger.error("Could not rotate pinned key for %s: %s", hostname, e)
+        return False
+    return True
+
+
+def _maas_oauth_header():
+    """Build the OAuth 1.0 PLAINTEXT Authorization header for the MAAS API."""
+    key = _read_maas_api_key().split(":")
+    return (
+        "Authorization: OAuth oauth_version=1.0, "
+        "oauth_signature_method=PLAINTEXT, "
+        f"oauth_consumer_key={key[0]}, oauth_token={key[1]}, "
+        f"oauth_signature=&{key[2]}, oauth_nonce=$(uuid), "
+        "oauth_timestamp=$(date +%s)"
+    )
+
+
+def _machine_last_deployed(system_id):
+    """Return epoch seconds of the machine's latest DEPLOYING->DEPLOYED
+    transition, None when MAAS is unreachable or shows no such event.
+
+    The MAAS event log is what makes a host-key change decidable: a machine
+    that was (re)installed after its key was pinned legitimately has a new
+    key, while an unexpected key change on a long-running machine may be an
+    impostor and must still fail closed.
+    """
+    if not _read_maas_api_key() or not os.getenv("MAAS_API_URL"):
+        return None
+    url = f"{os.getenv('MAAS_API_URL')}{system_id}/events/?level=info"
+    command = f'curl --header "{_maas_oauth_header()}" "{url}"'
+    try:
+        result = subprocess.run(
+            command, shell=True, capture_output=True, text=True, check=True
+        )
+        events = json.loads(result.stdout).get("events", [])
+    except (subprocess.CalledProcessError, json.JSONDecodeError, ValueError) as e:
+        logger.error("Failed to fetch MAAS event log for %s: %s", system_id, e)
+        return None
+    latest = None
+    for event in events:
+        description = event.get("description") or ""
+        if "deploying" in description.lower() and "deployed" in description.lower():
+            try:
+                when = parsedate_to_datetime(event.get("created")).timestamp()
+            except (TypeError, ValueError):
+                continue
+            if latest is None or when > latest:
+                latest = when
+    return latest
 
 
 class TofuHostKeyPolicy(paramiko.MissingHostKeyPolicy):
@@ -85,6 +190,7 @@ class TofuHostKeyPolicy(paramiko.MissingHostKeyPolicy):
             raise paramiko.SSHException(
                 "Could not persist SSH host key for %s: %s" % (hostname, e)
             )
+        _record_pin(hostname, time.time())
         logger.warning(
             "Pinned SSH host key for %s (%s) in %s",
             hostname,
@@ -93,11 +199,18 @@ class TofuHostKeyPolicy(paramiko.MissingHostKeyPolicy):
         )
 
 # Configure logging
-logging.basicConfig(
-    filename="/var/log/maas/wol/wol_service.log",
-    level=logging.INFO,
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-)
+try:
+    logging.basicConfig(
+        filename="/var/log/maas/wol/wol_service.log",
+        level=logging.INFO,
+        format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    )
+except OSError:
+    # Log dir absent (dev/test environments): log to stderr instead.
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    )
 logger = logging.getLogger("HTTPWoL")
 
 def _read_maas_api_key():
@@ -357,6 +470,68 @@ class HTTPWoL(http.server.SimpleHTTPRequestHandler):
         machine_status[mac_address] = "running"
         logger.info(f"WoL packet sent to MAC {mac_address}")
 
+    def _connect_ssh(self, target_ip, system_id):
+        """Open the shutdown SSH connection, rotating a stale pin when MAAS
+        can vouch for the key change.
+
+        Machines in this fleet are reimaged constantly and every reinstall
+        regenerates the SSH host key, so a pinned key mismatch is expected
+        after a redeploy. The pin is rotated only when the MAAS event log
+        shows a DEPLOYING->DEPLOYED transition newer than the pin; anything
+        else still fails closed.
+        """
+        ssh_key_path = _ssh_private_key_path()
+
+        def connect():
+            ssh = paramiko.SSHClient()
+            try:
+                ssh.load_host_keys(SSH_KNOWN_HOSTS_PATH)
+            except IOError:
+                pass  # no known_hosts file yet; first use creates it
+            ssh.set_missing_host_key_policy(TofuHostKeyPolicy(SSH_KNOWN_HOSTS_PATH))
+            ssh.connect(
+                target_ip,
+                username="ubuntu",
+                key_filename=ssh_key_path,
+                timeout=3,
+            )
+            return ssh
+
+        try:
+            return connect()
+        except paramiko.SSHException as e:
+            if "does not match" not in str(e) or not system_id:
+                raise
+
+        pinned_at = _pinned_at(target_ip)
+        if pinned_at is None:
+            # Pins written before the sidecar existed: fall back to the last
+            # modification of the pinned-hosts file as an upper bound.
+            try:
+                pinned_at = os.path.getmtime(SSH_KNOWN_HOSTS_PATH)
+            except OSError:
+                pinned_at = None
+        last_deployed = _machine_last_deployed(system_id)
+        if last_deployed is None or (pinned_at is not None and last_deployed <= pinned_at):
+            logger.error(
+                "Host key for %s changed and MAAS shows no reinstall after the "
+                "key was pinned; refusing to connect.",
+                target_ip,
+            )
+            raise paramiko.SSHException(
+                f"Host key for server '{target_ip}' does not match and no "
+                "reinstall is recorded in MAAS."
+            )
+
+        logger.warning(
+            "Rotating pinned host key for %s: MAAS shows a reinstall after the "
+            "key was pinned.",
+            target_ip,
+        )
+        if not _drop_pin(target_ip):
+            raise paramiko.SSHException(f"Could not rotate pinned key for {target_ip}.")
+        return connect()
+
     def _stop(self, mac_address):
         # Power-off must be idempotent: MAAS release calls this even when the
         # node is already down (a released machine may no longer have an IP
@@ -371,9 +546,7 @@ class HTTPWoL(http.server.SimpleHTTPRequestHandler):
 
         target_ip = self.get_ip_from_api(mac_address)
         logger.info(target_ip)
-        ssh_user = "ubuntu"
-        ssh_key_path = _ssh_private_key_path()
-        connection_timeout = 3
+        system_id = self.headers.get("System_id")
 
         if not target_ip:
             logger.error(f"IP address not found for MAC {mac_address}")
@@ -385,18 +558,7 @@ class HTTPWoL(http.server.SimpleHTTPRequestHandler):
 
         try:
             # Proceed with sending the shutdown signal.
-            ssh = paramiko.SSHClient()
-            try:
-                ssh.load_host_keys(SSH_KNOWN_HOSTS_PATH)
-            except IOError:
-                pass  # no known_hosts file yet; first use creates it
-            ssh.set_missing_host_key_policy(TofuHostKeyPolicy(SSH_KNOWN_HOSTS_PATH))
-            ssh.connect(
-                target_ip,
-                username=ssh_user,
-                key_filename=ssh_key_path,
-                timeout=connection_timeout,
-            )
+            ssh = self._connect_ssh(target_ip, system_id)
             ssh.exec_command("sudo shutdown now")
             self.send_response(http.client.OK)
             self.end_headers()

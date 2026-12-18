@@ -6,6 +6,7 @@ import sys
 import tempfile
 import time
 import unittest
+from email.utils import parsedate_to_datetime
 from collections import deque
 from io import BytesIO
 from unittest.mock import MagicMock, mock_open, patch
@@ -16,14 +17,19 @@ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 from io import BytesIO
 from unittest.mock import Mock
 
+import maas_webhook_2_5_4
 from maas_webhook_2_5_4 import (
     GET_REGEX,
     POST_REGEX,
     HTTPWoL,
     MACHINE_CACHE as machine_cache,
     TofuHostKeyPolicy,
+    _drop_pin,
+    _machine_last_deployed,
+    _pinned_at,
     _rate_limit_buckets,
     _read_maas_api_key,
+    _record_pin,
     _ssh_private_key_path,
     machine_status,
 )
@@ -41,7 +47,7 @@ class TestReadMaasApiKey(unittest.TestCase):
 
 
 class TestHTTPWoL(unittest.TestCase):
-    @patch.dict(os.environ, {"MAAS_API_KEY": os.getenv("MAAS_API_KEY")})
+    @patch.dict(os.environ, {"MAAS_API_KEY": os.getenv("MAAS_API_KEY", "")})
     def setUp(self):
         self.handler = HTTPWoL
         self.handler.username = None
@@ -225,8 +231,11 @@ class TestTofuHostKeyPolicy(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
         self.kh_path = os.path.join(self.tmp, "known_hosts_wol")
+        self._orig_pin_db = maas_webhook_2_5_4.SSH_PIN_DB_PATH
+        maas_webhook_2_5_4.SSH_PIN_DB_PATH = self.kh_path + ".pins"
 
     def tearDown(self):
+        maas_webhook_2_5_4.SSH_PIN_DB_PATH = self._orig_pin_db
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     @staticmethod
@@ -372,6 +381,157 @@ class TestRateLimiting(unittest.TestCase):
             handler._rate_limited()
         handler.do_GET()
         self.assertIn(b"OK", handler.wfile.getvalue())
+
+
+class TestHostKeyRotation(unittest.TestCase):
+    """A pinned key mismatch is rotated only when MAAS independently shows
+    the machine was reinstalled after the pin; anything else fails closed."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.kh_path = os.path.join(self.tmp, "known_hosts_wol")
+        self.pins_path = self.kh_path + ".pins"
+        self.handler = HTTPWoL.__new__(HTTPWoL)
+        self.handler.headers = {"System_id": "abc123"}
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _pinned_client(self):
+        client = MagicMock()
+        client.connect = MagicMock(
+            side_effect=paramiko.SSHException(
+                "Host key for server '10.0.0.9' does not match: got 'A', expected 'B'"
+            )
+        )
+        return client
+
+    def test_rotation_when_maas_shows_reinstall_after_pin(self):
+        with open(self.kh_path, "w") as f:
+            f.write("10.0.0.9 ssh-ed25519 stale\n")
+        with patch(
+            "maas_webhook_2_5_4._pinned_at", return_value=1000.0
+        ), patch(
+            "maas_webhook_2_5_4._machine_last_deployed", return_value=2000.0
+        ), patch(
+            "maas_webhook_2_5_4.SSH_KNOWN_HOSTS_PATH", self.kh_path
+        ), patch(
+            "maas_webhook_2_5_4.paramiko.SSHClient"
+        ) as client_cls:
+            # First connect raises the mismatch, the post-rotation retry wins.
+            fresh = MagicMock()
+            fresh.connect = MagicMock()
+            client_cls.side_effect = [self._pinned_client(), fresh]
+            handler = self.handler
+            result = handler._connect_ssh("10.0.0.9", "abc123")
+        self.assertIs(result, fresh)
+        # The stale entry was removed so TOFU re-pins the new key.
+        with open(self.kh_path) as f:
+            self.assertEqual(f.read(), "")
+        self.assertEqual(client_cls.call_count, 2)
+
+    def test_no_rotation_without_maas_reinstall_evidence(self):
+        with open(self.kh_path, "w") as f:
+            f.write("10.0.0.9 ssh-ed25519 stale\n")
+        with patch(
+            "maas_webhook_2_5_4._pinned_at", return_value=1000.0
+        ), patch(
+            "maas_webhook_2_5_4._machine_last_deployed", return_value=None
+        ), patch(
+            "maas_webhook_2_5_4.paramiko.SSHClient"
+        ) as client_cls:
+            client_cls.side_effect = [self._pinned_client()]
+            with self.assertRaises(paramiko.SSHException):
+                self.handler._connect_ssh("10.0.0.9", "abc123")
+        # The stale pin stays: the mismatch is not explained by MAAS.
+        with open(self.kh_path) as f:
+            self.assertIn("10.0.0.9", f.read())
+
+    def test_no_rotation_when_reinstall_older_than_pin(self):
+        with patch(
+            "maas_webhook_2_5_4._pinned_at", return_value=2000.0
+        ), patch(
+            "maas_webhook_2_5_4._machine_last_deployed", return_value=1000.0
+        ), patch(
+            "maas_webhook_2_5_4.paramiko.SSHClient"
+        ) as client_cls:
+            client_cls.side_effect = [self._pinned_client()]
+            with self.assertRaises(paramiko.SSHException):
+                self.handler._connect_ssh("10.0.0.9", "abc123")
+        self.assertEqual(client_cls.call_count, 1)
+
+    def test_unrelated_ssh_error_propagates(self):
+        with patch(
+            "maas_webhook_2_5_4.paramiko.SSHClient"
+        ) as client_cls:
+            failing = MagicMock()
+            failing.connect = MagicMock(
+                side_effect=paramiko.SSHException("Authentication failed")
+            )
+            client_cls.side_effect = [failing]
+            with self.assertRaises(paramiko.SSHException):
+                self.handler._connect_ssh("10.0.0.9", "abc123")
+
+    def test_drop_pin_keeps_other_hosts(self):
+        with open(self.kh_path, "w") as f:
+            f.write(
+                "10.0.0.9 ssh-ed25519 stale\n"
+                "[10.0.0.9]:22 ssh-ed25519 stale2\n"
+                "10.0.0.10 ssh-ed25519 keep\n"
+            )
+        with patch("maas_webhook_2_5_4.SSH_KNOWN_HOSTS_PATH", self.kh_path):
+            self.assertTrue(_drop_pin("10.0.0.9"))
+        with open(self.kh_path) as f:
+            remaining = f.read()
+        self.assertNotIn("10.0.0.9", remaining)
+        self.assertIn("10.0.0.10", remaining)
+
+    def test_record_and_read_pin_roundtrip(self):
+        with patch("maas_webhook_2_5_4.SSH_PIN_DB_PATH", self.pins_path):
+            _record_pin("10.0.0.9", 1234.5)
+            self.assertEqual(_pinned_at("10.0.0.9"), 1234.5)
+            _record_pin("10.0.0.10", 5678.0)
+            self.assertEqual(_pinned_at("10.0.0.9"), 1234.5)
+            self.assertEqual(_pinned_at("10.0.0.10"), 5678.0)
+
+    def test_machine_last_deployed_parses_events(self):
+        events = {
+            "events": [
+                {
+                    "created": "Wed, 17 Dec 2025 14:00:00 -0000",
+                    "description": "Node status transitioned from DEPLOYING to DEPLOYED",
+                },
+                {
+                    "created": "Wed, 16 Dec 2025 14:00:00 -0000",
+                    "description": "Node status transitioned from DEPLOYED to RELEASING",
+                },
+            ]
+        }
+        with patch.dict(
+            os.environ, {"MAAS_API_URL": "http://maas/MAAS/api/2.0/machines/"}
+        ), patch(
+            "maas_webhook_2_5_4._read_maas_api_key", return_value="a:b:c"
+        ), patch(
+            "maas_webhook_2_5_4.subprocess.run"
+        ) as run:
+            run.return_value = MagicMock(stdout=json.dumps(events))
+            when = _machine_last_deployed("abc123")
+        expected = parsedate_to_datetime(
+            "Wed, 17 Dec 2025 14:00:00 -0000"
+        ).timestamp()
+        self.assertEqual(when, expected)
+        self.assertIn("abc123/events/", run.call_args[0][0])
+
+    def test_machine_last_deployed_none_on_maas_failure(self):
+        with patch.dict(
+            os.environ, {"MAAS_API_URL": "http://maas/MAAS/api/2.0/machines/"}
+        ), patch(
+            "maas_webhook_2_5_4._read_maas_api_key", return_value="a:b:c"
+        ), patch(
+            "maas_webhook_2_5_4.subprocess.run",
+            side_effect=subprocess.CalledProcessError(1, "curl"),
+        ):
+            self.assertIsNone(_machine_last_deployed("abc123"))
 
 
 if __name__ == "__main__":
