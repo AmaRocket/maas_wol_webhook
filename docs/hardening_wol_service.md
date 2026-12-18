@@ -101,6 +101,12 @@ ACL line and reload HAProxy.
    Operational note: if a node is reinstalled, its host key changes and
    shutdowns fail by design until the stale line is removed from
    `known_hosts_wol` on both workers. See also section 3b (forced-command key).
+   **Update (2026-12-18):** the mismatch is now handled automatically when
+   MAAS can vouch for it — the service cross-checks the MAAS event log and
+   rotates the pin when a `DEPLOYING -> DEPLOYED` transition is newer than
+   the pinned key's timestamp (recorded in a `known_hosts_wol.pins` sidecar).
+   A key change MAAS cannot explain still fails closed. This ends the
+   manual `ssh-keygen -R` step after every reinstall.
 
 ### 3b. Node-side hardening: forced-command SSH key (curtin preseed)
 
